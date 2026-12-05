@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: alidukon
+    runtime: node
+    plan: starter            # доимий диск учун pullik режа керак (≈ $7/ой)
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    disk:
+      name: alidukon-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: DATA_DIR
+        value: /var/data
+      - key: ADMIN_PASSWORD
+        sync: false          # Render панелида ўзингиз киритасиз
+      - key: BOT_TOKEN
+        sync: false          # ихтиёрий
