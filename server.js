@@ -216,7 +216,10 @@ async function tgApi(method, body) {
   return j;
 }
 async function notifyOrder(order, base) {
-  if (!BOT_TOKEN || !ADMIN_CHAT_ID) return;
+  if (!BOT_TOKEN || !ADMIN_CHAT_ID) {
+    console.log("Telegram хабар юборилмади: BOT_TOKEN ёки ADMIN_CHAT_ID Render да киритилмаган");
+    return;
+  }
   const items = (order.items || []).map((i) => "• " + esc(i.name) + " × " + esc(i.qty) + " = " + esc(Number(i.price) * Number(i.qty))).join("\n");
   const pay = order.payMethod === "eshata" ? "Эсхата" : "Нақд (курьерга)";
   const text =
@@ -235,6 +238,7 @@ async function notifyOrder(order, base) {
       if (m) await tgApi("sendLocation", { chat_id: chat, latitude: Number(m[1]), longitude: Number(m[2]) });
       if (order.receiptImage && String(order.receiptImage).startsWith("/uploads/"))
         await tgApi("sendPhoto", { chat_id: chat, photo: base + order.receiptImage, caption: "Чек " + order.id });
+      console.log("Telegram: " + order.id + " буюртма хабари чат " + chat + " га юборилди");
     } catch (e) {
       console.error("Telegram юбориб бўлмади:", e.message);
     }
@@ -247,6 +251,25 @@ async function handleApi(req, res, url) {
   const m = req.method;
 
   if (p === "/api/health") return send(req, res, 200, { ok: true });
+
+  // Telegram созламаларини текшириш: браузерда /api/telegram-test?key=ADMIN_PASSWORD
+  if (p === "/api/telegram-test" && m === "GET") {
+    if (!safeEq(url.searchParams.get("key") || "", ADMIN_PASSWORD)) return send(req, res, 401, { error: "key нотўғри" });
+    const out = { BOT_TOKEN_borми: !!BOT_TOKEN, ADMIN_CHAT_ID_борми: !!ADMIN_CHAT_ID, ADMIN_CHAT_ID_қиймати: ADMIN_CHAT_ID };
+    if (!BOT_TOKEN) return send(req, res, 200, out);
+    try {
+      const me = await tgApi("getMe", {});
+      out.бот = me.ok ? "@" + me.result.username : "ТОКЕН НОТЎҒРИ: " + me.description;
+      out.хабарлар = [];
+      for (const chat of ADMIN_CHAT_ID.split(",").map((x) => x.trim()).filter(Boolean)) {
+        const r = await tgApi("sendMessage", { chat_id: chat, text: "✅ Alidukon: Telegram уланиши ишлаяпти" });
+        out.хабарлар.push({ chat, юборилдими: !!r.ok, сабаб: r.ok ? "" : r.description });
+      }
+    } catch (e) {
+      out.хато = "Telegram га уланиб бўлмади: " + e.message;
+    }
+    return send(req, res, 200, out);
+  }
 
   if (p === "/api/admin/login" && m === "POST") {
     if (tooMany(req)) return send(req, res, 429, { error: "Too many attempts" });
@@ -311,6 +334,7 @@ async function handleApi(req, res, url) {
       const order = normalize(Object.assign({}, o, { id: "#" + String(db.seq).padStart(4, "0"), clientId: cid, status: "new", createdAt: new Date().toISOString() }));
       db.orders.unshift(order);
       saveDb();
+      console.log("Янги буюртма қабул қилинди: " + order.id);
       notifyOrder(order, baseUrl(req)).catch((e) => console.error(e.message));
       return send(req, res, 200, { ok: true, order: { id: order.id } });
     }
@@ -396,5 +420,6 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, () => {
   console.log("Alidukon сервери ишга тушди: http://localhost:" + PORT);
   console.log("Маълумотлар папкаси:", DATA_DIR);
+  console.log("Telegram: BOT_TOKEN " + (BOT_TOKEN ? "бор" : "ЙЎҚ") + ", ADMIN_CHAT_ID " + (ADMIN_CHAT_ID ? "бор" : "ЙЎҚ"));
   if (ADMIN_PASSWORD === "nurxon2468") console.log("ЭСЛАТМА: ADMIN_PASSWORD ўзгартирилмаган — ўзингизнинг паролингизни қўйинг!");
 });
