@@ -286,9 +286,18 @@ async function handleApi(req, res, url) {
       if (!isAdmin(req)) return send(req, res, 401, { error: "Admin only" });
       const b = await readJson(req);
       if (!Array.isArray(b.products)) return send(req, res, 400, { error: "products required" });
-      db.state = normalize({ products: b.products, delivery: b.delivery, zone: b.zone, payment: b.payment });
+      // Омбор қолдиғи: админ уни ўзгартирмаган бўлса, сервердаги (мижозлар харидидан кейинги) қолдиқ сақланади
+      const base = b.stockBase && typeof b.stockBase === "object" ? b.stockBase : null;
+      const cur = {};
+      ((db.state && db.state.products) || []).forEach((x) => { cur[x.id] = x.stock; });
+      const products = b.products.map((x) =>
+        base && x && x.id in base && x.id in cur && Number(x.stock) === Number(base[x.id]) ? Object.assign({}, x, { stock: cur[x.id] }) : x
+      );
+      db.state = normalize({ products, delivery: b.delivery, zone: b.zone, payment: b.payment });
       saveDb();
-      return send(req, res, 200, { ok: true });
+      const stock = {};
+      db.state.products.forEach((x) => { stock[x.id] = x.stock; });
+      return send(req, res, 200, { ok: true, stock });
     }
   }
 
@@ -332,6 +341,14 @@ async function handleApi(req, res, url) {
       if (!o || !Array.isArray(o.items) || !o.items.length) return send(req, res, 400, { error: "Bad order" });
       db.seq += 1;
       const order = normalize(Object.assign({}, o, { id: "#" + String(db.seq).padStart(4, "0"), clientId: cid, status: "new", createdAt: new Date().toISOString() }));
+      // Харид қилинган маҳсулотлар омбордан камаяди
+      if (db.state && Array.isArray(db.state.products)) {
+        for (const it of order.items) {
+          const pr = it && it.id ? db.state.products.find((x) => x.id === it.id) : null;
+          const have = pr ? Number(pr.stock) : NaN;
+          if (pr && !isNaN(have)) pr.stock = Math.max(0, have - (Math.floor(Number(it.qty)) || 0));
+        }
+      }
       db.orders.unshift(order);
       saveDb();
       console.log("Янги буюртма қабул қилинди: " + order.id);
