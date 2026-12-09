@@ -336,18 +336,34 @@ async function handleApi(req, res, url) {
     if (m === "POST") {
       const b = await readJson(req);
       const cid = clientId(req, b.clientId);
-      if (!cid) return send(req, res, 403, { error: "Bad client" });
+      if (!cid) {
+        console.log("Буюртма РАД этилди: мижоз ID текширувдан ўтмади (BOT_TOKEN бошқа ботники бўлиши мумкин)");
+        return send(req, res, 403, { error: "Bad client" });
+      }
       const o = b.order;
       if (!o || !Array.isArray(o.items) || !o.items.length) return send(req, res, 400, { error: "Bad order" });
       db.seq += 1;
       const order = normalize(Object.assign({}, o, { id: "#" + String(db.seq).padStart(4, "0"), clientId: cid, status: "new", createdAt: new Date().toISOString() }));
       // Харид қилинган маҳсулотлар омбордан камаяди
       if (db.state && Array.isArray(db.state.products)) {
+        const norm = (t) => String(t == null ? "" : t).trim().toLowerCase();
         for (const it of order.items) {
-          const pr = it && it.id ? db.state.products.find((x) => x.id === it.id) : null;
+          // 1) ID бўйича, 2) ID бўлмаса — ном ва нарх бўйича топади
+          let pr = it && it.id ? db.state.products.find((x) => x.id === it.id) : null;
+          if (!pr && it) {
+            pr = db.state.products.find((x) => Number(x.price) === Number(it.price) && Object.values(x.names || {}).some((n) => norm(n) && norm(n) === norm(it.name)));
+          }
           const have = pr ? Number(pr.stock) : NaN;
-          if (pr && !isNaN(have)) pr.stock = Math.max(0, have - (Math.floor(Number(it.qty)) || 0));
+          if (pr && !isNaN(have)) {
+            const left = Math.max(0, have - (Math.floor(Number(it.qty)) || 0));
+            pr.stock = left;
+            console.log("Омбор: " + String(it.name).trim() + " " + have + " → " + left);
+          } else {
+            console.log("Омбор: маҳсулот топилмади (камайтирилмади): " + String(it && it.name).trim());
+          }
         }
+      } else {
+        console.log("Омбор камайтирилмади: серверда маҳсулотлар рўйхати йўқ (админга бир марта киринг)");
       }
       db.orders.unshift(order);
       saveDb();
