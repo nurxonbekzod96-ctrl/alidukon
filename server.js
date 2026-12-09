@@ -439,7 +439,14 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(204, cors());
       return res.end();
     }
-    if (url.pathname.startsWith("/api/")) return await handleApi(req, res, url);
+    if (url.pathname.startsWith("/api/")) {
+      // Logs да кўриш учун: ўзгартирувчи сўровлар ва хатолар
+      res.on("finish", () => {
+        if (req.method !== "GET" && req.method !== "OPTIONS" || res.statusCode >= 400)
+          console.log("API " + req.method + " " + url.pathname + " → " + res.statusCode);
+      });
+      return await handleApi(req, res, url);
+    }
     if (req.method === "GET" || req.method === "HEAD") return serveStatic(req, res, url);
     res.writeHead(405);
     res.end();
