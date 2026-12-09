@@ -435,6 +435,10 @@ function serveStatic(req, res, url) {
 const server = http.createServer(async (req, res) => {
   const rawUrl = req.url;
   req.url = String(req.url || "/").replace(/^\/{2,}/, "/"); // "//api/..." каби манзилларни тўғрилайди
+  { // "/[object Object]/api/..." каби нотўғри олд қисмни олиб ташлайди
+    const k = req.url.indexOf("/api/");
+    if (k > 0) req.url = req.url.slice(k);
+  }
   const url = new URL(req.url, "http://localhost");
   // Logs да кўриш учун: ўзгартирувчи сўровлар ва хатолар (қайси манзил, қандай жавоб)
   res.on("finish", () => {

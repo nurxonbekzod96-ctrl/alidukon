@@ -4,8 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Alidukon</title>
-  <!-- Сервер манзили: фронтенд ва сервер бир жойда бўлса бўш қолдиринг. GitHub Pages да бўлса, мас: "https://alidukon.onrender.com" -->
-  <script>window.API_BASE = "";</script>
+  <!-- Сервер манзили: фронтенд ва сервер бир жойда бўлса бўш қолдиринг. GitHub Pages да бўлса, мас: window.ALIDUKON_API = "https://alidukon.onrender.com" -->
+  <script>window.ALIDUKON_API = "";</script>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script data-metaai-device-permissions="1">(function installDevicePermissionRuntime() {
   if (window.parent === window)
@@ -2110,7 +2110,7 @@ input:focus,select:focus,textarea:focus{
   <div id="root"></div>
   
   <script type="module">
-const SRV={base:String(window.API_BASE||"").replace(/\/$/,""),pw:"",loaded:false,last:null,profLoaded:false,lastProf:null,pending:0,status:0,mem:null,
+const SRV={base:(typeof window.ALIDUKON_API==="string"&&/^https?:\/\//.test(window.ALIDUKON_API)?window.ALIDUKON_API.replace(/\/$/,""):""),pw:"",loaded:false,last:null,profLoaded:false,lastProf:null,pending:0,status:0,mem:null,
 cidGet(){try{const w=window.Telegram&&window.Telegram.WebApp,u=w&&w.initDataUnsafe&&w.initDataUnsafe.user;if(u&&u.id)return"tg"+u.id}catch(e){}let id=null;try{id=localStorage.getItem("alidukon_cid")}catch(e){}if(!id)id=SRV.mem;if(!id){id="c"+Date.now().toString(36)+Math.random().toString(36).slice(2,12);SRV.mem=id;try{localStorage.setItem("alidukon_cid",id)}catch(e){}}return id},
 hdr(admin){const h={"Content-Type":"application/json"};try{const w=window.Telegram&&window.Telegram.WebApp;if(w&&w.initData)h["x-tg-init-data"]=w.initData}catch(e){}if(admin&&SRV.pw)h["x-admin-password"]=SRV.pw;return h},
 async get(path,admin){try{const r=await fetch(SRV.base+path,{headers:SRV.hdr(admin)});SRV.status=r.status;if(!r.ok)return null;return await r.json()}catch(e){SRV.status=0;return null}},
