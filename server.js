@@ -12,6 +12,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const zlib = require("zlib");
 
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, "data"));
@@ -23,44 +24,80 @@ const PUBLIC_URL = (process.env.PUBLIC_URL || "").replace(/\/$/, "");
 const PUBLIC_DIR = __dirname; // index.html шу папкада туради
 const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
 const DB_FILE = path.join(DATA_DIR, "db.json");
+const ORDERS_FILE = path.join(DATA_DIR, "orders.json"); // буюртмалар алоҳида файлда (тез сақлаш учун)
 const MAX_BODY = 40 * 1024 * 1024;
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 /* ---------------- Маълумотлар омбори (JSON файл) ---------------- */
-let db = { state: null, profiles: {}, orders: [], seq: 0 };
+let db = { state: null, profiles: {}, orders: [], seq: 0, ver: 1 };
+const dirty = { main: false, orders: false };
 try {
-  db = Object.assign(db, JSON.parse(fs.readFileSync(DB_FILE, "utf8")));
+  const raw = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+  db.state = raw.state || null;
+  db.profiles = raw.profiles || {};
+  db.seq = raw.seq || 0;
+  if (Array.isArray(raw.orders) && raw.orders.length) { db.orders = raw.orders; dirty.orders = true; dirty.main = true; } // эски формат: буюртмалар db.json ичида эди
 } catch (e) {
   if (e.code !== "ENOENT") console.error("db.json ўқилмади:", e.message);
 }
+try {
+  const ord = JSON.parse(fs.readFileSync(ORDERS_FILE, "utf8"));
+  if (Array.isArray(ord)) db.orders = ord;
+} catch (e) {
+  if (e.code !== "ENOENT") console.error("orders.json ўқилмади:", e.message);
+}
+// Мижоз бўйича тез излаш учун индекс
+const byClient = new Map();
+const byId = new Map();
+function indexOrder(o, front) {
+  byId.set(o.id, o);
+  let list = byClient.get(o.clientId);
+  if (!list) byClient.set(o.clientId, (list = []));
+  if (front) list.unshift(o); else list.push(o);
+}
+for (const o of db.orders) indexOrder(o, false);
+
 let saveTimer = null;
 let saving = false;
-function saveDb() {
+function saveDb(which) {
+  if (which === "orders") dirty.orders = true;
+  else if (which === "main") dirty.main = true;
+  else dirty.main = dirty.orders = true;
   if (saveTimer) return;
-  saveTimer = setTimeout(async () => {
-    saveTimer = null;
-    if (saving) return saveDb();
-    saving = true;
-    try {
-      const tmp = DB_FILE + ".tmp";
-      await fs.promises.writeFile(tmp, JSON.stringify(db));
-      await fs.promises.rename(tmp, DB_FILE); // атомар ёзиш — файл бузилмайди
-    } catch (e) {
-      console.error("Сақлашда хато:", e.message);
+  saveTimer = setTimeout(() => { saveTimer = null; flushAsync(); }, 800);
+}
+async function writeAtomic(file, text) {
+  const tmp = file + ".tmp";
+  await fs.promises.writeFile(tmp, text);
+  await fs.promises.rename(tmp, file); // атомар ёзиш — файл бузилмайди
+}
+async function flushAsync() {
+  if (saving) return;
+  saving = true;
+  try {
+    while (dirty.main || dirty.orders) {
+      const m = dirty.main, o = dirty.orders;
+      dirty.main = dirty.orders = false;
+      if (m) await writeAtomic(DB_FILE, JSON.stringify({ state: db.state, profiles: db.profiles, seq: db.seq }));
+      if (o) await writeAtomic(ORDERS_FILE, JSON.stringify(db.orders));
     }
-    saving = false;
-  }, 150);
+  } catch (e) {
+    console.error("Сақлашда хато:", e.message);
+  }
+  saving = false;
 }
 function flushSync() {
   try {
-    fs.writeFileSync(DB_FILE, JSON.stringify(db));
+    fs.writeFileSync(DB_FILE, JSON.stringify({ state: db.state, profiles: db.profiles, seq: db.seq }));
+    fs.writeFileSync(ORDERS_FILE, JSON.stringify(db.orders));
   } catch (e) {
     console.error(e.message);
   }
 }
 process.on("SIGTERM", () => { flushSync(); process.exit(0); });
 process.on("SIGINT", () => { flushSync(); process.exit(0); });
+if (dirty.orders) flushAsync(); // эски форматдан кўчириш
 
 /* ---------------- Расмларни файлга ажратиш ---------------- */
 const EXT = { "image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif" };
@@ -108,9 +145,51 @@ function baseUrl(req) {
   const proto = (req.headers["x-forwarded-proto"] || "http").split(",")[0].trim();
   return proto + "://" + req.headers.host;
 }
+function wantsGzip(req) {
+  return /\bgzip\b/.test(req.headers["accept-encoding"] || "");
+}
 function send(req, res, status, data, extra) {
-  const body = JSON.stringify(absolutize(data, baseUrl(req)));
-  res.writeHead(status, Object.assign({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }, cors(), extra));
+  let body = Buffer.from(JSON.stringify(absolutize(data, baseUrl(req))));
+  const h = Object.assign({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", Vary: "Accept-Encoding" }, cors(), extra);
+  if (body.length > 1024 && wantsGzip(req)) {
+    body = zlib.gzipSync(body, { level: 4 });
+    h["Content-Encoding"] = "gzip";
+  }
+  h["Content-Length"] = body.length;
+  res.writeHead(status, h);
+  res.end(body);
+}
+// Катта ва кам ўзгарадиган жавоблар (маҳсулотлар рўйхати, омбор қолдиғи) — бир марта тайёрланиб, хотирада турали
+const cacheMap = new Map();
+function stockMap() {
+  const s = {};
+  if (db.state && Array.isArray(db.state.products)) db.state.products.forEach((x) => { s[x.id] = x.stock; });
+  return s;
+}
+function cachedBody(kind, req) {
+  const base = baseUrl(req);
+  const key = kind + "|" + base;
+  let c = cacheMap.get(key);
+  if (!c || c.ver !== db.ver) {
+    const obj = kind === "state" ? db.state || {} : { stock: stockMap() };
+    const json = Buffer.from(JSON.stringify(absolutize(obj, base)));
+    c = { ver: db.ver, json, gz: zlib.gzipSync(json, { level: 6 }), etag: '"' + crypto.createHash("sha1").update(json).digest("hex").slice(0, 24) + '"' };
+    if (cacheMap.size > 20) cacheMap.clear();
+    cacheMap.set(key, c);
+  }
+  return c;
+}
+function sendCached(req, res, c) {
+  const h = Object.assign({ "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-cache", ETag: c.etag, Vary: "Accept-Encoding" }, cors());
+  if (req.headers["if-none-match"] === c.etag) {
+    res.writeHead(304, h);
+    return res.end();
+  }
+  const gz = wantsGzip(req);
+  const body = gz ? c.gz : c.json;
+  if (gz) h["Content-Encoding"] = "gzip";
+  h["Content-Length"] = body.length;
+  res.writeHead(200, h);
   res.end(body);
 }
 function cors() {
@@ -121,13 +200,14 @@ function cors() {
     "Access-Control-Max-Age": "86400",
   };
 }
-function readJson(req) {
+function readJson(req, max) {
+  const limit = max || MAX_BODY;
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on("data", (c) => {
       size += c.length;
-      if (size > MAX_BODY) {
+      if (size > limit) {
         reject(Object.assign(new Error("Too large"), { status: 413 }));
         req.destroy();
         return;
@@ -281,7 +361,7 @@ async function handleApi(req, res, url) {
 
   // Умумий дўкон маълумотлари
   if (p === "/api/state") {
-    if (m === "GET") return send(req, res, 200, db.state || {});
+    if (m === "GET") return sendCached(req, res, cachedBody("state", req));
     if (m === "PUT") {
       if (!isAdmin(req)) return send(req, res, 401, { error: "Admin only" });
       const b = await readJson(req);
@@ -294,12 +374,16 @@ async function handleApi(req, res, url) {
         base && x && x.id in base && x.id in cur && Number(x.stock) === Number(base[x.id]) ? Object.assign({}, x, { stock: cur[x.id] }) : x
       );
       db.state = normalize({ products, delivery: b.delivery, zone: b.zone, payment: b.payment });
-      saveDb();
+      db.ver++;
+      saveDb("main");
       const stock = {};
       db.state.products.forEach((x) => { stock[x.id] = x.stock; });
       return send(req, res, 200, { ok: true, stock });
     }
   }
+
+  // Фақат омбор қолдиқлари (кичик ва тез; мижозлар шуни тез-тез сўрайди)
+  if (p === "/api/stock" && m === "GET") return sendCached(req, res, cachedBody("stock", req));
 
   // Мижоз профили
   let mm = /^\/api\/profile\/([^/]+)$/.exec(p);
@@ -316,7 +400,7 @@ async function handleApi(req, res, url) {
         lang,
         updatedAt: new Date().toISOString(),
       };
-      saveDb();
+      saveDb("main");
       return send(req, res, 200, { ok: true });
     }
   }
@@ -328,13 +412,16 @@ async function handleApi(req, res, url) {
   // Буюртмалар
   if (p === "/api/orders") {
     if (m === "GET") {
-      if (isAdmin(req)) return send(req, res, 200, { orders: db.orders });
+      if (isAdmin(req)) {
+        const lim = Math.min(2000, Math.max(1, Number(url.searchParams.get("limit")) || 500)); // энг сўнгги буюртмалар
+        return send(req, res, 200, { orders: db.orders.slice(0, lim), total: db.orders.length });
+      }
       const cid = clientId(req, url.searchParams.get("clientId"));
       if (!cid) return send(req, res, 403, { error: "Bad client" });
-      return send(req, res, 200, { orders: db.orders.filter((o) => o.clientId === cid) });
+      return send(req, res, 200, { orders: (byClient.get(cid) || []).slice(0, 100) });
     }
     if (m === "POST") {
-      const b = await readJson(req);
+      const b = await readJson(req, 12 * 1024 * 1024);
       const cid = clientId(req, b.clientId);
       if (!cid) {
         console.log("Буюртма РАД этилди: мижоз ID текширувдан ўтмади (BOT_TOKEN бошқа ботники бўлиши мумкин)");
@@ -357,6 +444,7 @@ async function handleApi(req, res, url) {
           if (pr && !isNaN(have)) {
             const left = Math.max(0, have - (Math.floor(Number(it.qty)) || 0));
             pr.stock = left;
+            db.ver++;
             console.log("Омбор: " + String(it.name).trim() + " " + have + " → " + left);
           } else {
             console.log("Омбор: маҳсулот топилмади (камайтирилмади): " + String(it && it.name).trim());
@@ -366,6 +454,7 @@ async function handleApi(req, res, url) {
         console.log("Омбор камайтирилмади: серверда маҳсулотлар рўйхати йўқ (админга бир марта киринг)");
       }
       db.orders.unshift(order);
+      indexOrder(order, true);
       saveDb();
       console.log("Янги буюртма қабул қилинди: " + order.id);
       notifyOrder(order, baseUrl(req)).catch((e) => console.error(e.message));
@@ -377,10 +466,10 @@ async function handleApi(req, res, url) {
     if (!isAdmin(req)) return send(req, res, 401, { error: "Admin only" });
     const b = await readJson(req);
     if (!["new", "preparing", "onway", "delivered"].includes(b.status)) return send(req, res, 400, { error: "Bad status" });
-    const o = db.orders.find((x) => x.id === decodeURIComponent(mm[1]));
+    const o = byId.get(decodeURIComponent(mm[1]));
     if (!o) return send(req, res, 404, { error: "Not found" });
     o.status = b.status;
-    saveDb();
+    saveDb("orders");
     return send(req, res, 200, { ok: true });
   }
 
@@ -404,32 +493,67 @@ function findIndex() {
   }
   return null;
 }
+let indexCache = null;
+function getIndex() {
+  if (indexCache) return indexCache;
+  const f = findIndex();
+  if (!f) return null;
+  const buf = fs.readFileSync(f);
+  indexCache = {
+    buf,
+    gz: zlib.gzipSync(buf, { level: 9 }),
+    br: zlib.brotliCompressSync(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9 } }),
+    etag: '"' + crypto.createHash("sha1").update(buf).digest("hex").slice(0, 24) + '"',
+  };
+  return indexCache;
+}
 function serveStatic(req, res, url) {
-  let rel = decodeURIComponent(url.pathname);
-  let file, cache = "no-cache", isUpload = false;
+  const rel = decodeURIComponent(url.pathname);
   if (rel.startsWith("/uploads/")) {
-    file = path.normalize(path.join(UPLOAD_DIR, rel.slice("/uploads".length)));
+    const file = path.normalize(path.join(UPLOAD_DIR, rel.slice("/uploads".length)));
     if (!file.startsWith(UPLOAD_DIR)) {
       res.writeHead(403);
       return res.end();
     }
-    cache = "public, max-age=31536000, immutable";
-    isUpload = true;
-  } else if (rel === "/" || rel === "/index.html") {
-    file = findIndex(); // фақат дўкон саҳифаси берилади, server.js ва бошқалар ташқарига чиқмайди
-  }
-  if (!file) {
-    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-    return res.end("index.html topilmadi / index.html файли топилмади");
-  }
-  fs.readFile(file, (err, buf) => {
-    if (err) {
-      res.writeHead(404, { "Content-Type": "text/plain" });
-      return res.end("Not found");
+    const etag = '"' + path.basename(file) + '"'; // файл номи мазмун хеши, шунинг учун ўзгармайди
+    const h0 = Object.assign({ "Cache-Control": "public, max-age=31536000, immutable", ETag: etag }, cors());
+    if (req.headers["if-none-match"] === etag) {
+      res.writeHead(304, h0);
+      return res.end();
     }
-    res.writeHead(200, Object.assign({ "Content-Type": MIME[path.extname(file).toLowerCase()] || "application/octet-stream", "Cache-Control": cache }, isUpload ? cors() : {}));
-    res.end(buf);
-  });
+    return fs.stat(file, (err, st) => {
+      if (err || !st.isFile()) {
+        res.writeHead(404, { "Content-Type": "text/plain" });
+        return res.end("Not found");
+      }
+      res.writeHead(200, Object.assign(h0, { "Content-Type": MIME[path.extname(file).toLowerCase()] || "application/octet-stream", "Content-Length": st.size }));
+      if (req.method === "HEAD") return res.end();
+      const rs = fs.createReadStream(file);
+      rs.on("error", () => res.destroy());
+      rs.pipe(res);
+    });
+  }
+  if (rel === "/" || rel === "/index.html") {
+    const ix = getIndex(); // фақат дўкон саҳифаси берилади, server.js ва бошқалар ташқарига чиқмайди
+    if (!ix) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      return res.end("index.html topilmadi / index.html файли топилмади");
+    }
+    const h = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache", ETag: ix.etag, Vary: "Accept-Encoding" };
+    if (req.headers["if-none-match"] === ix.etag) {
+      res.writeHead(304, h);
+      return res.end();
+    }
+    const ae = req.headers["accept-encoding"] || "";
+    let body = ix.buf;
+    if (/\bbr\b/.test(ae)) { body = ix.br; h["Content-Encoding"] = "br"; }
+    else if (/\bgzip\b/.test(ae)) { body = ix.gz; h["Content-Encoding"] = "gzip"; }
+    h["Content-Length"] = body.length;
+    res.writeHead(200, h);
+    return res.end(req.method === "HEAD" ? undefined : body);
+  }
+  res.writeHead(404, { "Content-Type": "text/plain" });
+  res.end("Not found");
 }
 
 const server = http.createServer(async (req, res) => {
@@ -460,6 +584,9 @@ const server = http.createServer(async (req, res) => {
     if (!res.headersSent) send(req, res, status, { error: e.message });
   }
 });
+
+server.keepAliveTimeout = 65000; // Render прокси билан 502 хатоси чиқмаслиги учун
+server.headersTimeout = 66000;
 
 server.listen(PORT, () => {
   console.log("Alidukon сервери ишга тушди: http://localhost:" + PORT);
