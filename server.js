@@ -330,7 +330,7 @@ async function handleApi(req, res, url) {
   const p = url.pathname;
   const m = req.method;
 
-  if (p === "/api/health") return send(req, res, 200, { ok: true });
+  if (p === "/api/health") return send(req, res, 200, { ok: true, thumbs: !!sharp });
 
   // Telegram созламаларини текшириш: браузерда /api/telegram-test?key=ADMIN_PASSWORD
   if (p === "/api/telegram-test" && m === "GET") {
@@ -376,6 +376,7 @@ async function handleApi(req, res, url) {
       db.state = normalize({ products, delivery: b.delivery, zone: b.zone, payment: b.payment });
       db.ver++;
       saveDb("main");
+      scheduleWarm(3000);
       const stock = {};
       db.state.products.forEach((x) => { stock[x.id] = x.stock; });
       return send(req, res, 200, { ok: true, stock });
@@ -476,6 +477,110 @@ async function handleApi(req, res, url) {
   return send(req, res, 404, { error: "Not found" });
 }
 
+/* ---------------- Кичик расмлар (thumbnails) ---------------- */
+// sharp кутубхонаси ўрнатилган бўлса, расмлар керакли ўлчамда кичрайтирилиб берилади (10 баравар тез).
+// Ўрнатилмаган бўлса — расм аслидагидек берилади (ҳеч нарса бузилмайди).
+let sharp = null;
+if (!process.env.NO_SHARP) {
+  try {
+    sharp = require("sharp");
+    sharp.cache(false);
+    sharp.concurrency(1);
+  } catch (e) {
+    sharp = null;
+  }
+}
+const THUMB_DIR = path.join(DATA_DIR, "thumbs");
+fs.mkdirSync(THUMB_DIR, { recursive: true });
+const THUMB_WIDTHS = [120, 240, 480, 720, 1080];
+const thumbPending = new Map();
+let thumbActive = 0;
+const thumbQueue = [];
+function runLimited(fn) {
+  return new Promise((resolve, reject) => {
+    const go = () => {
+      thumbActive++;
+      fn().then(resolve, reject).finally(() => {
+        thumbActive--;
+        const next = thumbQueue.shift();
+        if (next) next();
+      });
+    };
+    if (thumbActive < 2) go(); else thumbQueue.push(go);
+  });
+}
+function thumbFile(name, w) {
+  return path.join(THUMB_DIR, name.replace(/\.[a-z0-9]+$/i, "") + "." + w + ".webp");
+}
+function makeThumb(file, name, w) {
+  const out = thumbFile(name, w);
+  if (thumbPending.has(out)) return thumbPending.get(out);
+  const pr = runLimited(async () => {
+    try { await fs.promises.access(out); return out; } catch (e) {}
+    const buf = await sharp(file).rotate().resize({ width: w, withoutEnlargement: true }).webp({ quality: 72 }).toBuffer();
+    const tmp = out + "." + process.pid + ".tmp";
+    await fs.promises.writeFile(tmp, buf);
+    await fs.promises.rename(tmp, out);
+    return out;
+  }).finally(() => thumbPending.delete(out));
+  thumbPending.set(out, pr);
+  return pr;
+}
+function pickWidth(req) {
+  const want = Number(new URL(req.url, "http://x").searchParams.get("w")) || 0;
+  if (!want) return 0;
+  return THUMB_WIDTHS.find((x) => x >= want) || THUMB_WIDTHS[THUMB_WIDTHS.length - 1];
+}
+// Маҳсулот расмларининг кичик нусхаларини олдиндан тайёрлаб қўяди (мижозлар биринчи марта кирганда кутиб қолмасин)
+// Кичик расмлар хотирада сақланади (файлдан ўқишдан кўра бир неча баравар тез)
+const memCache = new Map();
+let memBytes = 0;
+const MEM_LIMIT = 80 * 1024 * 1024;
+function memGet(f) {
+  const hit = memCache.get(f);
+  if (hit) { memCache.delete(f); memCache.set(f, hit); }
+  return hit;
+}
+function memPut(f, buf) {
+  if (buf.length > 2 * 1024 * 1024) return;
+  memCache.set(f, buf);
+  memBytes += buf.length;
+  for (const [k, b] of memCache) {
+    if (memBytes <= MEM_LIMIT) break;
+    memCache.delete(k);
+    memBytes -= b.length;
+  }
+}
+let warming = false;
+async function warmThumbs() {
+  if (!sharp || warming || !db.state || !Array.isArray(db.state.products)) return;
+  warming = true;
+  try {
+    const names = new Set();
+    for (const p of db.state.products) for (const u of p.images || (p.image ? [p.image] : [])) {
+      const m = /\/uploads\/([a-f0-9]+\.(?:jpe?g|png|webp))$/i.exec(String(u)); // нисбий ҳам, тўлиқ манзил ҳам
+      if (m) names.add(m[1]);
+    }
+    for (const name of names) {
+      const file = path.join(UPLOAD_DIR, name);
+      for (const w of [120, 480]) {
+        try { await makeThumb(file, name, w); } catch (e) {}
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+    if (names.size) console.log("Кичик расмлар тайёр: " + names.size + " та расм");
+  } catch (e) {
+    console.error("warmThumbs:", e.message);
+  }
+  warming = false;
+}
+let warmTimer = null;
+function scheduleWarm(ms) {
+  if (!sharp) return;
+  clearTimeout(warmTimer);
+  warmTimer = setTimeout(warmThumbs, ms);
+}
+
 /* ---------------- Статик файллар ---------------- */
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml", ".ico": "image/x-icon" };
 function findIndex() {
@@ -515,22 +620,40 @@ function serveStatic(req, res, url) {
       res.writeHead(403);
       return res.end();
     }
-    const etag = '"' + path.basename(file) + '"'; // файл номи мазмун хеши, шунинг учун ўзгармайди
+    const base = path.basename(file);
+    const w = sharp && /\.(jpe?g|png|webp)$/i.test(base) ? pickWidth(req) : 0;
+    const etag = '"' + base + (w ? "." + w : "") + '"'; // файл номи мазмун хеши, шунинг учун ўзгармайди
     const h0 = Object.assign({ "Cache-Control": "public, max-age=31536000, immutable", ETag: etag }, cors());
     if (req.headers["if-none-match"] === etag) {
       res.writeHead(304, h0);
       return res.end();
     }
-    return fs.stat(file, (err, st) => {
-      if (err || !st.isFile()) {
-        res.writeHead(404, { "Content-Type": "text/plain" });
-        return res.end("Not found");
-      }
-      res.writeHead(200, Object.assign(h0, { "Content-Type": MIME[path.extname(file).toLowerCase()] || "application/octet-stream", "Content-Length": st.size }));
-      if (req.method === "HEAD") return res.end();
-      const rs = fs.createReadStream(file);
-      rs.on("error", () => res.destroy());
-      rs.pipe(res);
+    const stream = (f) =>
+      fs.stat(f, (err, st) => {
+        if (err || !st.isFile()) {
+          res.writeHead(404, { "Content-Type": "text/plain" });
+          return res.end("Not found");
+        }
+        res.writeHead(200, Object.assign({}, h0, { "Content-Type": MIME[path.extname(f).toLowerCase()] || "application/octet-stream", "Content-Length": st.size }));
+        if (req.method === "HEAD") return res.end();
+        const rs = fs.createReadStream(f);
+        rs.on("error", () => res.destroy());
+        rs.pipe(res);
+      });
+    if (!w) return stream(file);
+    const sendBuf = (buf) => {
+      res.writeHead(200, Object.assign({}, h0, { "Content-Type": "image/webp", "Content-Length": buf.length }));
+      res.end(req.method === "HEAD" ? undefined : buf);
+    };
+    const out = thumbFile(base, w);
+    const cached = memGet(out);
+    if (cached) return sendBuf(cached);
+    return fs.access(file, (err) => {
+      if (err) return stream(file); // аслий расм йўқ — 404 қайтарилади
+      makeThumb(file, base, w)
+        .then((f) => fs.promises.readFile(f))
+        .then((buf) => { memPut(out, buf); sendBuf(buf); })
+        .catch(() => stream(file)); // кичрайтириб бўлмаса — аслини беради
     });
   }
   if (rel === "/" || rel === "/index.html") {
@@ -589,6 +712,8 @@ server.keepAliveTimeout = 65000; // Render прокси билан 502 хато�
 server.headersTimeout = 66000;
 
 server.listen(PORT, () => {
+  scheduleWarm(8000);
+  console.log("Расмларни кичрайтириш (sharp): " + (sharp ? "ёқилган" : "ЎЧИРИЛГАН — расмлар аслидагидек берилади"));
   console.log("Alidukon сервери ишга тушди: http://localhost:" + PORT);
   console.log("Маълумотлар папкаси:", DATA_DIR);
   console.log("Telegram: BOT_TOKEN " + (BOT_TOKEN ? "бор" : "ЙЎҚ") + ", ADMIN_CHAT_ID " + (ADMIN_CHAT_ID ? "бор" : "ЙЎҚ"));
