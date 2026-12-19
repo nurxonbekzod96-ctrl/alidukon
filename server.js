@@ -25,13 +25,16 @@ const PUBLIC_DIR = __dirname; // index.html шу папкада туради
 const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
 const DB_FILE = path.join(DATA_DIR, "db.json");
 const ORDERS_FILE = path.join(DATA_DIR, "orders.json"); // буюртмалар алоҳида файлда (тез сақлаш учун)
+const CLIENTS_FILE = path.join(DATA_DIR, "clients.json"); // дўкондан фойдаланган мижозлар
+const MESSAGES_FILE = path.join(DATA_DIR, "messages.json"); // қўллаб-қувватлаш хабарлари
+const TG_API = (process.env.TG_API_BASE || "https://api.telegram.org").replace(/\/$/, "");
 const MAX_BODY = 40 * 1024 * 1024;
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 /* ---------------- Маълумотлар омбори (JSON файл) ---------------- */
-let db = { state: null, profiles: {}, orders: [], seq: 0, ver: 1 };
-const dirty = { main: false, orders: false };
+let db = { state: null, profiles: {}, orders: [], seq: 0, ver: 1, clients: {}, messages: [], msgSeq: 0, ann: [], annSeq: 0 };
+const dirty = { main: false, orders: false, clients: false, messages: false };
 try {
   const raw = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
   db.state = raw.state || null;
@@ -47,6 +50,19 @@ try {
 } catch (e) {
   if (e.code !== "ENOENT") console.error("orders.json ўқилмади:", e.message);
 }
+try {
+  const cl = JSON.parse(fs.readFileSync(CLIENTS_FILE, "utf8"));
+  if (cl && typeof cl === "object") db.clients = cl;
+} catch (e) {
+  if (e.code !== "ENOENT") console.error("clients.json ўқилмади:", e.message);
+}
+try {
+  const ms = JSON.parse(fs.readFileSync(MESSAGES_FILE, "utf8"));
+  if (ms && Array.isArray(ms.items)) { db.messages = ms.items; db.msgSeq = ms.seq || 0; }
+  if (ms && Array.isArray(ms.ann)) { db.ann = ms.ann; db.annSeq = ms.annSeq || 0; } // админ юборган умумий хабарлар
+} catch (e) {
+  if (e.code !== "ENOENT") console.error("messages.json ўқилмади:", e.message);
+}
 // Мижоз бўйича тез излаш учун индекс
 const byClient = new Map();
 const byId = new Map();
@@ -58,11 +74,37 @@ function indexOrder(o, front) {
 }
 for (const o of db.orders) indexOrder(o, false);
 
+const touchSaved = new Map();
+const supportRate = new Map();
+function touchClient(cid, u) {
+  const now = Date.now();
+  let c = db.clients[cid];
+  let changed = false;
+  if (!c) { c = db.clients[cid] = { id: cid, first: now, last: now, visits: 1 }; changed = true; }
+  if (u && u.id) {
+    const fn = String(u.first_name || "").slice(0, 60), ln = String(u.last_name || "").slice(0, 60), un = String(u.username || "").slice(0, 60);
+    if (c.tg !== u.id || c.fn !== fn || c.ln !== ln || c.un !== un) { c.tg = u.id; c.fn = fn; c.ln = ln; c.un = un; changed = true; }
+  }
+  if (now - c.last > 30 * 60 * 1000) { c.visits = (c.visits || 0) + 1; changed = true; }
+  c.last = now;
+  if (changed || now - (touchSaved.get(cid) || 0) > 10 * 60 * 1000) {
+    touchSaved.set(cid, now);
+    if (touchSaved.size > 200000) touchSaved.clear();
+    saveDb("clients");
+  }
+}
+function tgInfo(req) {
+  const init = req.headers["x-tg-init-data"];
+  return init && BOT_TOKEN ? tgUser(init) : null;
+}
+
 let saveTimer = null;
 let saving = false;
 function saveDb(which) {
   if (which === "orders") dirty.orders = true;
   else if (which === "main") dirty.main = true;
+  else if (which === "clients") dirty.clients = true;
+  else if (which === "messages") dirty.messages = true;
   else dirty.main = dirty.orders = true;
   if (saveTimer) return;
   saveTimer = setTimeout(() => { saveTimer = null; flushAsync(); }, 800);
@@ -76,11 +118,13 @@ async function flushAsync() {
   if (saving) return;
   saving = true;
   try {
-    while (dirty.main || dirty.orders) {
-      const m = dirty.main, o = dirty.orders;
-      dirty.main = dirty.orders = false;
+    while (dirty.main || dirty.orders || dirty.clients || dirty.messages) {
+      const m = dirty.main, o = dirty.orders, c = dirty.clients, g = dirty.messages;
+      dirty.main = dirty.orders = dirty.clients = dirty.messages = false;
       if (m) await writeAtomic(DB_FILE, JSON.stringify({ state: db.state, profiles: db.profiles, seq: db.seq }));
       if (o) await writeAtomic(ORDERS_FILE, JSON.stringify(db.orders));
+      if (c) await writeAtomic(CLIENTS_FILE, JSON.stringify(db.clients));
+      if (g) await writeAtomic(MESSAGES_FILE, JSON.stringify({ items: db.messages, seq: db.msgSeq, ann: db.ann, annSeq: db.annSeq }));
     }
   } catch (e) {
     console.error("Сақлашда хато:", e.message);
@@ -91,6 +135,8 @@ function flushSync() {
   try {
     fs.writeFileSync(DB_FILE, JSON.stringify({ state: db.state, profiles: db.profiles, seq: db.seq }));
     fs.writeFileSync(ORDERS_FILE, JSON.stringify(db.orders));
+    fs.writeFileSync(CLIENTS_FILE, JSON.stringify(db.clients));
+    fs.writeFileSync(MESSAGES_FILE, JSON.stringify({ items: db.messages, seq: db.msgSeq, ann: db.ann, annSeq: db.annSeq }));
   } catch (e) {
     console.error(e.message);
   }
@@ -286,7 +332,7 @@ const str = (v, n) => String(v == null ? "" : v).slice(0, n);
 /* ---------------- Telegram га хабар юбориш ---------------- */
 const esc = (t) => String(t == null ? "" : t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 async function tgApi(method, body) {
-  const r = await fetch("https://api.telegram.org/bot" + BOT_TOKEN + "/" + method, {
+  const r = await fetch(TG_API + "/bot" + BOT_TOKEN + "/" + method, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -294,6 +340,81 @@ async function tgApi(method, body) {
   const j = await r.json().catch(() => ({}));
   if (!j.ok) console.error("Telegram хато (" + method + "):", j.description || r.status);
   return j;
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const OPEN_BTN = { uz: "🛒 Дўконни очиш", tg: "🛒 Кушодани дӯкон", ru: "🛒 Открыть магазин", en: "🛒 Open shop" };
+const STATUS_MSG = {
+  preparing: { uz: "👨‍🍳 Буюртмангиз {id} тайёрланмоқда.", tg: "👨‍🍳 Фармоиши шумо {id} омода карда истодааст.", ru: "👨‍🍳 Ваш заказ {id} готовится.", en: "👨‍🍳 Your order {id} is being prepared." },
+  onway: { uz: "🚚 Буюртмангиз {id} йўлда!", tg: "🚚 Фармоиши шумо {id} дар роҳ аст!", ru: "🚚 Ваш заказ {id} в пути!", en: "🚚 Your order {id} is on the way!" },
+  delivered: { uz: "✅ Буюртмангиз {id} етказилди. Харид учун раҳмат!", tg: "✅ Фармоиши шумо {id} расонида шуд. Ташаккур барои харид!", ru: "✅ Ваш заказ {id} доставлен. Спасибо за покупку!", en: "✅ Your order {id} was delivered. Thank you for your purchase!" },
+};
+const REPLY_HEAD = { uz: "💬 Қўллаб-қувватлаш жавоби:", tg: "💬 Ҷавоби маркази дастгирӣ:", ru: "💬 Ответ службы поддержки:", en: "💬 Support reply:" };
+function pickLang(cid) {
+  const l = db.profiles[cid] && db.profiles[cid].lang;
+  return ["uz", "tg", "ru", "en"].includes(l) ? l : "uz";
+}
+// Битта мижозга Telegram орқали хабар юбориш (хато бўлса йиқилмайди, натижани қайтаради)
+async function tgSend(chat, text, opts, attempt) {
+  try {
+    const body = { chat_id: chat, text: String(text).slice(0, 4000), disable_web_page_preview: true };
+    if (opts && opts.shop && /^https:\/\//.test(opts.shop)) {
+      body.reply_markup = { inline_keyboard: [[{ text: opts.btn || OPEN_BTN.uz, web_app: { url: opts.shop } }]] };
+    }
+    const r = await fetch(TG_API + "/bot" + BOT_TOKEN + "/sendMessage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (j.ok) return { ok: true };
+    if (j.error_code === 429 && j.parameters && j.parameters.retry_after && (attempt || 0) < 2) {
+      await sleep(Math.min(30, j.parameters.retry_after) * 1000 + 200); // Telegram "секинроқ" деса, кутиб қайта уринади
+      return tgSend(chat, text, opts, (attempt || 0) + 1);
+    }
+    return { ok: false, err: j.description || String(r.status), code: j.error_code };
+  } catch (e) {
+    return { ok: false, err: e.message };
+  }
+}
+function markClient(cid, ok) {
+  const cl = db.clients[cid];
+  if (!cl) return;
+  if (ok && cl.fail) { delete cl.fail; saveDb("clients"); }
+  else if (!ok && !cl.fail) { cl.fail = 1; saveDb("clients"); }
+}
+// Буюртма ҳолати ўзгарганда мижозга хабар
+async function notifyStatus(o, status, shop) {
+  if (!BOT_TOKEN) return;
+  const m = /^tg(\d+)$/.exec(o.clientId || "");
+  const msgs = STATUS_MSG[status];
+  if (!m || !msgs) return;
+  const lang = pickLang(o.clientId);
+  const r = await tgSend(m[1], msgs[lang].replace("{id}", o.id), { shop, btn: OPEN_BTN[lang] });
+  markClient(o.clientId, r.ok);
+  if (!r.ok) console.log("Мижозга хабар юборилмади (" + o.clientId + "): " + r.err);
+}
+// Мижоз қўллаб-қувватлашга ёзганда админга Telegram хабари
+async function notifySupport(msg) {
+  if (!BOT_TOKEN || !ADMIN_CHAT_ID) return;
+  const text = "💬 Қўллаб-қувватлаш хабари\n\n👤 " + (msg.name || "—") + (msg.un ? " (@" + msg.un + ")" : "") + "\n\n" + msg.text + "\n\nЖавоб бериш: дўкон → Профил → Админ → Мижозлар";
+  for (const chat of ADMIN_CHAT_ID.split(",").map((x) => x.trim()).filter(Boolean)) await tgSend(chat, text);
+}
+// Ҳамма мижозга хабар юбориш (секундига ~15 та, Telegram чегарасидан паст)
+let bc = { running: false, total: 0, sent: 0, failed: 0, text: "", startedAt: 0, finishedAt: 0 };
+async function runBroadcast(ids, text, shop) {
+  for (const cid of ids) {
+    const cl = db.clients[cid];
+    if (!cl || !cl.tg) { bc.failed++; continue; }
+    const lang = pickLang(cid);
+    const r = await tgSend(cl.tg, text, { shop, btn: OPEN_BTN[lang] });
+    if (r.ok) bc.sent++; else { bc.failed++; if (bc.failed <= 5) console.log("Умумий хабар юборилмади (" + cid + "): " + r.err); }
+    markClient(cid, r.ok);
+    await sleep(65);
+  }
+  bc.running = false;
+  bc.finishedAt = Date.now();
+  console.log("Умумий хабар тугади: юборилди " + bc.sent + ", юборилмади " + bc.failed);
 }
 async function notifyOrder(order, base) {
   if (!BOT_TOKEN || !ADMIN_CHAT_ID) {
@@ -391,7 +512,10 @@ async function handleApi(req, res, url) {
   if (mm) {
     const cid = clientId(req, decodeURIComponent(mm[1]));
     if (!cid) return send(req, res, 403, { error: "Bad client" });
-    if (m === "GET") return send(req, res, 200, db.profiles[cid] || {});
+    if (m === "GET") {
+      touchClient(cid, tgInfo(req)); // дўкон очилганда мижоз рўйхатга олинади
+      return send(req, res, 200, db.profiles[cid] || {});
+    }
     if (m === "PUT") {
       const b = await readJson(req);
       const pr = b.profile || {};
@@ -410,6 +534,123 @@ async function handleApi(req, res, url) {
     return send(req, res, 200, { profiles: db.profiles });
   }
 
+  // Дўкондан хабарлар (админ юборган умумий хабарлар) — мижознинг профилида кўринади
+  if (p === "/api/announcements" && m === "GET") return send(req, res, 200, { items: db.ann.slice(0, 20) });
+
+  // Қўллаб-қувватлаш маркази (мижоз ёзади)
+  if (p === "/api/support") {
+    if (m === "GET") {
+      const cid = clientId(req, url.searchParams.get("clientId"));
+      if (!cid) return send(req, res, 403, { error: "Bad client" });
+      const items = db.messages.filter((x) => x.cid === cid).slice(0, 20).map((x) => ({ id: x.id, text: x.text, at: x.at, replies: x.replies || [] }));
+      return send(req, res, 200, { items });
+    }
+    if (m === "POST") {
+      const b = await readJson(req, 64 * 1024);
+      const cid = clientId(req, b.clientId);
+      if (!cid) return send(req, res, 403, { error: "Bad client" });
+      const text = str(b.text, 1000).trim();
+      if (text.length < 2) return send(req, res, 400, { error: "Too short" });
+      const now = Date.now();
+      const arr = (supportRate.get(cid) || []).filter((t) => now - t < 600000);
+      if (arr.length >= 5) return send(req, res, 429, { error: "Too many" }); // 10 дақиқада 5 тадан кўп эмас
+      arr.push(now);
+      supportRate.set(cid, arr);
+      if (supportRate.size > 20000) supportRate.clear();
+      touchClient(cid, tgInfo(req));
+      const cl = db.clients[cid] || {};
+      db.msgSeq += 1;
+      const msg = { id: "m" + db.msgSeq, cid, name: str(b.name, 80).trim() || [cl.fn, cl.ln].filter(Boolean).join(" "), un: cl.un || "", text, at: new Date().toISOString(), read: false, replies: [] };
+      db.messages.unshift(msg);
+      if (db.messages.length > 3000) db.messages.length = 3000;
+      saveDb("messages");
+      console.log("Қўллаб-қувватлаш: янги хабар " + msg.id + " (" + cid + ")");
+      notifySupport(msg).catch((e) => console.error(e.message));
+      return send(req, res, 200, { ok: true, id: msg.id });
+    }
+  }
+
+  // Админ: мижозлар, хабарлар, умумий хабар юбориш
+  if (p.startsWith("/api/admin/") && p !== "/api/admin/login") {
+    if (!isAdmin(req)) return send(req, res, 401, { error: "Admin only" });
+    if (p === "/api/admin/overview" && m === "GET") {
+      const all = Object.values(db.clients);
+      const now = Date.now(), DAY = 86400000;
+      const stats = {
+        total: all.length,
+        today: all.filter((c) => now - c.first < DAY).length,
+        active24: all.filter((c) => now - c.last < DAY).length,
+        active7: all.filter((c) => now - c.last < 7 * DAY).length,
+        withTelegram: all.filter((c) => c.tg).length,
+        reachable: all.filter((c) => c.tg && !c.fail).length,
+        unread: db.messages.filter((x) => !x.read).length,
+      };
+      const list = all.sort((a, b) => b.last - a.last).slice(0, 30).map((c) => {
+        const pr = (db.profiles[c.id] || {}).profile || {};
+        return { id: c.id, name: [c.fn, c.ln].filter(Boolean).join(" ") || pr.name || "", username: c.un || "", phone: pr.phone || "", tg: !!c.tg, fail: !!c.fail, first: c.first, last: c.last, orders: (byClient.get(c.id) || []).length };
+      });
+      return send(req, res, 200, { stats, list });
+    }
+    if (p === "/api/admin/messages" && m === "GET") {
+      const items = db.messages.slice(0, 100).map((x) => Object.assign({}, x, { wasUnread: !x.read }));
+      let changed = false;
+      for (const x of db.messages.slice(0, 100)) if (!x.read) { x.read = true; changed = true; } // очилгач ўқилган деб белгиланади
+      if (changed) saveDb("messages");
+      return send(req, res, 200, { items, unread: db.messages.filter((x) => !x.read).length });
+    }
+    const rm = /^\/api\/admin\/messages\/([^/]+)\/reply$/.exec(p);
+    if (rm && m === "POST") {
+      const msg = db.messages.find((x) => x.id === decodeURIComponent(rm[1]));
+      if (!msg) return send(req, res, 404, { error: "Not found" });
+      const b = await readJson(req, 64 * 1024);
+      const text = str(b.text, 1000).trim();
+      if (!text) return send(req, res, 400, { error: "Empty" });
+      msg.replies = msg.replies || [];
+      msg.replies.push({ text, at: new Date().toISOString() });
+      msg.read = true;
+      saveDb("messages");
+      let delivered = false;
+      const cl = db.clients[msg.cid];
+      if (BOT_TOKEN && cl && cl.tg) {
+        const lang = pickLang(msg.cid);
+        const r = await tgSend(cl.tg, REPLY_HEAD[lang] + "\n\n" + text, { shop: baseUrl(req), btn: OPEN_BTN[lang] });
+        delivered = r.ok;
+        markClient(msg.cid, r.ok);
+        if (!r.ok) console.log("Жавоб юборилмади (" + msg.cid + "): " + r.err);
+      }
+      return send(req, res, 200, { ok: true, delivered });
+    }
+    const dm = /^\/api\/admin\/announcements\/([^/]+)\/delete$/.exec(p);
+    if (dm && m === "POST") {
+      const k = db.ann.findIndex((x) => x.id === decodeURIComponent(dm[1]));
+      if (k < 0) return send(req, res, 404, { error: "Not found" });
+      db.ann.splice(k, 1);
+      saveDb("messages");
+      return send(req, res, 200, { ok: true });
+    }
+    if (p === "/api/admin/broadcast") {
+      if (m === "GET") return send(req, res, 200, bc);
+      if (m === "POST") {
+        if (bc.running) return send(req, res, 409, { error: "Юбориш давом этяпти" });
+        const b = await readJson(req, 64 * 1024);
+        const text = str(b.text, 1000).trim();
+        if (text.length < 2) return send(req, res, 400, { error: "Too short" });
+        // 1) хабар ҳамма мижознинг профилидаги "Дўкондан хабарлар" бўлимига тушади (браузердан кирганларга ҳам)
+        db.annSeq += 1;
+        db.ann.unshift({ id: "a" + db.annSeq, text, at: new Date().toISOString() });
+        if (db.ann.length > 200) db.ann.length = 200;
+        saveDb("messages");
+        // 2) Telegram орқали ботда ҳам юборилади
+        const ids = BOT_TOKEN ? Object.values(db.clients).filter((c) => c.tg).map((c) => c.id) : [];
+        bc = { running: ids.length > 0, total: ids.length, sent: 0, failed: 0, text, startedAt: Date.now(), finishedAt: ids.length ? 0 : Date.now() };
+        if (ids.length) runBroadcast(ids, text, baseUrl(req)).catch((e) => { bc.running = false; console.error(e.message); });
+        console.log("Умумий хабар бошланди: " + ids.length + " та мижоз");
+        return send(req, res, 200, { ok: true, total: ids.length });
+      }
+    }
+    return send(req, res, 404, { error: "Not found" });
+  }
+
   // Буюртмалар
   if (p === "/api/orders") {
     if (m === "GET") {
@@ -419,6 +660,7 @@ async function handleApi(req, res, url) {
       }
       const cid = clientId(req, url.searchParams.get("clientId"));
       if (!cid) return send(req, res, 403, { error: "Bad client" });
+      touchClient(cid, tgInfo(req));
       return send(req, res, 200, { orders: (byClient.get(cid) || []).slice(0, 100) });
     }
     if (m === "POST") {
@@ -428,6 +670,7 @@ async function handleApi(req, res, url) {
         console.log("Буюртма РАД этилди: мижоз ID текширувдан ўтмади (BOT_TOKEN бошқа ботники бўлиши мумкин)");
         return send(req, res, 403, { error: "Bad client" });
       }
+      touchClient(cid, tgInfo(req));
       const o = b.order;
       if (!o || !Array.isArray(o.items) || !o.items.length) return send(req, res, 400, { error: "Bad order" });
       db.seq += 1;
@@ -469,8 +712,10 @@ async function handleApi(req, res, url) {
     if (!["new", "preparing", "onway", "delivered"].includes(b.status)) return send(req, res, 400, { error: "Bad status" });
     const o = byId.get(decodeURIComponent(mm[1]));
     if (!o) return send(req, res, 404, { error: "Not found" });
+    if (o.status === b.status) return send(req, res, 200, { ok: true });
     o.status = b.status;
     saveDb("orders");
+    notifyStatus(o, b.status, baseUrl(req)).catch((e) => console.error(e.message)); // мижозга "Буюртмангиз йўлда" хабари
     return send(req, res, 200, { ok: true });
   }
 
